@@ -1,29 +1,78 @@
-"""Compare stories written under GPT-6.3 Astra and GPT-5.6 Luna on the same topics: shared opening, longest common passage, shared names.
+"""Compare stories written under GPT-6.3 Astra and GPT-5.6 Luna on the same topics.
 
-The baseline is the same comparison across different topics.
+Shows the shared opening, the longest common passage and shared names. The baseline is the same
+comparison across different topics.
 Exploratory: written after the quota measurement, not part of the verdict.
 Usage: python stories.py QUOTA_RUN_DIR
 """
-import json, re, sys
+
+import re
+import sys
 from collections import Counter
 from difflib import SequenceMatcher
 from pathlib import Path
 
-
-def words(s): return re.findall(r"[A-Za-z0-9'’]+", s)
-
-
-def run(x, y):
-    m = SequenceMatcher(None, x, y, autojunk=False).find_longest_match(0, len(x), 0, len(y)); return m.size, ' '.join(x[m.a:m.a + m.size])
+from common import ASTRA, LUNA_56, read_jsonl
 
 
-def main(d):
-    R = [json.loads(l) for l in open(Path(d) / 'raw.jsonl', encoding='utf-8')]; S = {(r['model'], r['topic']): r['r']['text'] for r in R if 'r' in r}; tp = list(dict.fromkeys(t for _, t in S)); A, L = 'gpt-6.3-astra', 'gpt-5.6-luna'
-    names = lambda s: {w for w, c in Counter(re.findall(r'(?<=[a-z,] )[A-Z][a-z]{2,}', s)).items() if c >= 3}
-    for t in tp:
-        a, l = S[A, t], S[L, t]; wa, wl = words(a), words(l); k = next((i for i, (x, y) in enumerate(zip(wa, wl)) if x != y), min(len(wa), len(wl))); n, s = run(wa, wl)
-        print(f'\n{t}\n  одинаковых слов подряд с самого начала: {k}\n  самый длинный общий кусок: {n} слов: "{s[:160]}"\n  общие имена: {sorted(names(a) & names(l))}\n  Astra: {" ".join(a.split())[:170]}\n  Luna:  {" ".join(l.split())[:170]}')
-    bg = [run(words(S[A, x]), words(S[L, y]))[0] for x in tp for y in tp if x != y]; print(f'\nфон, рассказы на разные темы: самый длинный общий кусок в среднем {sum(bg) / len(bg):.1f} слов, максимум {max(bg)}')
+def words(text):
+    return re.findall(r"[A-Za-z0-9'’]+", text)
 
 
-if __name__ == '__main__': sys.stdout.reconfigure(encoding='utf-8'); main(sys.argv[1])
+def longest_common_run(first, second):
+    """Longest run of words found in both lists. Returns its length and text."""
+    matcher = SequenceMatcher(None, first, second, autojunk=False)
+    match = matcher.find_longest_match(0, len(first), 0, len(second))
+    return match.size, ' '.join(first[match.a : match.a + match.size])
+
+
+def shared_opening(first, second):
+    """Number of identical words from the very beginning."""
+    for position, (left, right) in enumerate(zip(first, second)):
+        if left != right:
+            return position
+    return min(len(first), len(second))
+
+
+def frequent_names(text):
+    """Capitalized words inside sentences that occur at least three times."""
+    counts = Counter(re.findall(r'(?<=[a-z,] )[A-Z][a-z]{2,}', text))
+    return {name for name, count in counts.items() if count >= 3}
+
+
+def excerpt(text, size=170):
+    return ' '.join(text.split())[:size]
+
+
+def main(folder):
+    rows = [row for row in read_jsonl(Path(folder) / 'raw.jsonl') if 'r' in row]
+    stories = {(row['model'], row['topic']): row['r']['text'] for row in rows}
+    topics = list(dict.fromkeys(topic for _, topic in stories))
+
+    for topic in topics:
+        astra, luna = stories[ASTRA, topic], stories[LUNA_56, topic]
+        size, passage = longest_common_run(words(astra), words(luna))
+        print(f'\n{topic}')
+        print(
+            '  одинаковых слов подряд с самого начала:', shared_opening(words(astra), words(luna))
+        )
+        print(f'  самый длинный общий кусок: {size} слов: "{passage[:160]}"')
+        print('  общие имена:', sorted(frequent_names(astra) & frequent_names(luna)))
+        print('  Astra:', excerpt(astra))
+        print('  Luna: ', excerpt(luna))
+
+    baseline = [
+        longest_common_run(words(stories[ASTRA, first]), words(stories[LUNA_56, second]))[0]
+        for first in topics
+        for second in topics
+        if first != second
+    ]
+    print(
+        '\nфон, рассказы на разные темы: самый длинный общий кусок в среднем '
+        f'{sum(baseline) / len(baseline):.1f} слов, максимум {max(baseline)}'
+    )
+
+
+if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')
+    main(sys.argv[1])

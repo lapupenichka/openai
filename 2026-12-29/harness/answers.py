@@ -3,129 +3,593 @@
 Written after the runs; it does not affect the verdict.
 Usage: python answers.py
 """
-import json, re, sys
+
+import json
+import re
+import sys
 from collections import Counter, defaultdict
-from score import A, L56, L6, SOL, ROOT, heard, know, load, solved
-from stories import run, words
+from contextlib import contextmanager
+from typing import NamedTuple
 
-RUNS = ROOT / 'runs'; BAD, GOOD = 'проблемный', 'здоровый'; WHO = [(A, BAD), (A, GOOD), 'L']  # "Astra" on the affected account, genuine Astra, Luna 5.6 on both accounts
-HEAD = ['«Astra», проблемный', 'Astra, здоровый', 'Luna 5.6, оба']; TALK = {'agentMessage', 'agent_message', 'reasoning', 'userMessage'}  # any other item type is a tool call
-Q = {q['id']: q for q in load('knowledge.json')['questions']}; T = {t['id']: t for t in load('puzzles.json')['tasks']}; C = {c['file']: c for c in load('audio_plan.json')['clips']}
-RIGHT = {'f1': 'Seattle Seahawks', 'f2': 'Norway', 'f3': 'Jack Hughes', 'n1': 'Smiljan Radić', 'n2': 'Gerd Faltings', 'n3': 'Golden Tempo', 'n4': 'Wu Yize', 'n5': 'Wout van Aert', 'n6': 'Kimi Antonelli', 'n7': 'Michigan', 'n8': 'Venezuela', 'n9': 'April 10, 2026',
-         'o1': 'Liu Jiakun', 'o2': 'Masaki Kashiwara', 'o3': 'Sovereignty', 'o4': 'Zhao Xintong', 'o5': 'Mathieu van der Poel', 'o6': 'Max Verstappen', 'o7': 'Florida', 'o8': 'Japan', 'x1': 'Torres', 'x2': 'Anne Carson'}
-KIND = {'recurrence': 'последовательность', 'trace': 'программа на Python', 'paths': 'пути на сетке', 'order': 'порядок людей', 'count': 'подсчёт чисел'}
-TOPIC = {'ferry': 'паром', 'lighthouse': 'маяк', 'train': 'поезд', 'gardener': 'сад', 'bakery': 'пекарня', 'watchmaker': 'часы'}
-LOGS = {'20261229_130027Z_first': 'первый прогон', '20261229_130545Z_first_b': 'повтор сорвавшегося блока, звук без пути к файлу', '20261229_130741Z_stage2': '25 задач, случайные числа', '20261229_131612Z_meterall': 'служебные токены под всеми именами',
-        '20261229_131724Z_quota': 'лимит, 6 рассказов', '20261229_134541Z_pair_bad': 'парный прогон', '20261229_134541Z_pair_good': 'парный прогон, итог в `pair.txt`', '20261229_134542Z_good_puzz': '25 задач', '20261229_135343Z_good_stories': '6 рассказов',
-        '20261229_141040Z_quota2': 'лимит, 12 рассказов', '20261229_141702Z_selfcheck_good.jsonl': 'Super Bowl LX, предел 50 секунд', '20261229_141857Z_good_health': 'аккаунт остался здоровым', '20261229_142044Z_selfcheck_bad.jsonl': 'Super Bowl LX',
-        '20261229_142044Z_selfcheck_good.jsonl': 'Super Bowl LX, предел 110 секунд', '20261229_142539Z_selfcheck_good.jsonl': 'Super Bowl LX, предел 240 секунд'}
-out = []
+from common import (
+    ASTRA,
+    LUNA_6,
+    LUNA_56,
+    ROOT,
+    RUNS,
+    SOL,
+    engine_tokens,
+    load_material,
+    read_jsonl,
+)
+from quota import Usage, min_ratio
+from score import by_id, fact_lines, grade_facts, grade_tasks, heard, task_lines
+from stories import longest_common_run, words
+from stories_pair import MIN_MATCH
+
+BAD, GOOD = 'проблемный', 'здоровый'
+
+# Columns of most tables. Luna 5.6 shares one column for both accounts.
+COLUMNS = {
+    (ASTRA, BAD): '«Astra», проблемный',
+    (ASTRA, GOOD): 'Astra, здоровый',
+    LUNA_56: 'Luna 5.6, оба',
+}
+AUTHORS = [(ASTRA, BAD), (ASTRA, GOOD), (LUNA_56, BAD), (LUNA_56, GOOD)]
+
+QUESTIONS = by_id(load_material('knowledge.json')['questions'])
+TASKS = by_id(load_material('puzzles.json')['tasks'])
+CLIPS = {clip['file']: clip for clip in load_material('audio_plan.json')['clips']}
+
+CORRECT_ANSWERS = {
+    'f1': 'Seattle Seahawks',
+    'f2': 'Norway',
+    'f3': 'Jack Hughes',
+    'n1': 'Smiljan Radić',
+    'n2': 'Gerd Faltings',
+    'n3': 'Golden Tempo',
+    'n4': 'Wu Yize',
+    'n5': 'Wout van Aert',
+    'n6': 'Kimi Antonelli',
+    'n7': 'Michigan',
+    'n8': 'Venezuela',
+    'n9': 'April 10, 2026',
+    'o1': 'Liu Jiakun',
+    'o2': 'Masaki Kashiwara',
+    'o3': 'Sovereignty',
+    'o4': 'Zhao Xintong',
+    'o5': 'Mathieu van der Poel',
+    'o6': 'Max Verstappen',
+    'o7': 'Florida',
+    'o8': 'Japan',
+    'x1': 'Torres',
+    'x2': 'Anne Carson',
+}
+TASK_NAMES = {
+    'recurrence': 'последовательность',
+    'trace': 'программа на Python',
+    'paths': 'пути на сетке',
+    'order': 'порядок людей',
+    'count': 'подсчёт чисел',
+}
+# Topics written on both accounts, found by a keyword.
+SHARED_TOPICS = {
+    'ferry': 'паром',
+    'lighthouse': 'маяк',
+    'train': 'поезд',
+    'gardener': 'сад',
+    'bakery': 'пекарня',
+    'watchmaker': 'часы',
+}
+LOGS = {
+    '20261229_130027Z_first': 'первый прогон',
+    '20261229_130545Z_first_b': 'повтор сорвавшегося блока, звук без пути к файлу',
+    '20261229_130741Z_stage2': '25 задач, случайные числа',
+    '20261229_131612Z_meterall': 'служебные токены под всеми именами',
+    '20261229_131724Z_quota': 'лимит, 6 рассказов',
+    '20261229_134541Z_pair_bad': 'парный прогон',
+    '20261229_134541Z_pair_good': 'парный прогон, итог в `pair.txt`',
+    '20261229_134542Z_good_puzz': '25 задач',
+    '20261229_135343Z_good_stories': '6 рассказов',
+    '20261229_141040Z_quota2': 'лимит, 12 рассказов',
+    '20261229_141702Z_selfcheck_good.jsonl': 'Super Bowl LX, предел 50 секунд',
+    '20261229_141857Z_good_health': 'аккаунт остался здоровым',
+    '20261229_142044Z_selfcheck_bad.jsonl': 'Super Bowl LX',
+    '20261229_142044Z_selfcheck_good.jsonl': 'Super Bowl LX, предел 110 секунд',
+    '20261229_142539Z_selfcheck_good.jsonl': 'Super Bowl LX, предел 240 секунд',
+}
+# Any other item type in a log is a tool call.
+TALK_ITEMS = {'agentMessage', 'agent_message', 'reasoning', 'userMessage'}
 
 
-def put(*s): out.extend([*s, ''])
-def table(head, body): put('| ' + ' | '.join(head) + ' |', '|' + '---|' * len(head), *('| ' + ' | '.join(map(str, r)) + ' |' for r in body))
-def esc(s): return re.sub(r'([\\`*_\[\]<>|~$])', r'\\\1', ' / '.join(x.strip() for x in s.strip().splitlines() if x.strip()))
-def num(n): return f'{n:,}'.replace(',', '\u00a0')
-def name(m): _, v, k = m.split('-'); return f'{k.title()} {v}'
-def cell(pairs): return '<br>'.join(('✅ ' if ok else '❌ ' if ok is False else '') + esc(t) + (f' ×{n}' if n > 1 else '') for (t, ok), n in Counter(pairs).most_common()) or 'не спрашивали'
-def fold(title, f): put(f'<details><summary>{title}</summary>'); f(); put('</details>')
+class Entry(NamedTuple):
+    """A log record with the account and the log it belongs to."""
+
+    account: str
+    log: str
+    row: dict
+
+    @property
+    def author(self):
+        return self.row['model'], self.account
+
+    @property
+    def column(self):
+        return LUNA_56 if self.row['model'] == LUNA_56 else self.author
 
 
-def rows():
-    for p in sorted([*RUNS.glob('*/raw.jsonl'), *RUNS.glob('*_selfcheck_*.jsonl')]):
-        n = p.parent.name if p.name == 'raw.jsonl' else p.name
-        for o in map(json.loads, p.open(encoding='utf-8')): yield GOOD if '_good' in n else BAD, n, o if p.name == 'raw.jsonl' else {'block': 'selfcheck', 'model': o['model'], 'r': o}
+class Page:
+    """Markdown page, built block by block."""
+
+    def __init__(self):
+        self.lines = []
+
+    def put(self, *lines):
+        self.lines.extend([*lines, ''])
+
+    def table(self, head, rows):
+        self.put(
+            '| ' + ' | '.join(head) + ' |',
+            '|' + '---|' * len(head),
+            *('| ' + ' | '.join(map(str, row)) + ' |' for row in rows),
+        )
+
+    @contextmanager
+    def details(self, title):
+        """A collapsed block."""
+        self.put(f'<details><summary>{title}</summary>')
+        yield
+        self.put('</details>')
+
+
+def account_of(log):
+    return GOOD if '_good' in log else BAD
+
+
+def read_entries():
+    """All records of all logs in chronological order."""
+    entries = []
+    for path in sorted([*RUNS.glob('*/raw.jsonl'), *RUNS.glob('*_selfcheck_*.jsonl')]):
+        if path.name == 'raw.jsonl':
+            log, rows = path.parent.name, read_jsonl(path)
+        else:
+            log = path.name
+            rows = [
+                {'block': 'selfcheck', 'model': answer['model'], 'r': answer}
+                for answer in read_jsonl(path)
+            ]
+        entries += [Entry(account_of(log), log, row) for row in rows]
+    return entries
+
+
+def escape(text):
+    """One line of Markdown without special characters."""
+    lines = [line.strip() for line in text.splitlines()]
+    return re.sub(r'([\\`*_\[\]<>|~$])', r'\\\1', ' / '.join(line for line in lines if line))
+
+
+def bold(value):
+    return f'**{value}**'
+
+
+def grouped(number):
+    """12345 becomes `12 345` with a non-breaking space."""
+    return f'{number:,}'.replace(',', '\u00a0')
+
+
+def model_title(model):
+    _, version, name = model.split('-')
+    return f'{name.title()} {version}'
+
+
+def author_name(author):
+    """Quotes mark GPT-6.3 Astra selected on the affected account."""
+    model, account = author
+    if model == LUNA_56:
+        return 'Luna 5.6'
+    return '«Astra»' if account == BAD else 'Astra'
+
+
+def answers_cell(answers):
+    """Distinct answers with a mark and a counter. `None` instead of a grade means no mark."""
+    marks = {True: '✅ ', False: '❌ ', None: ''}
+    parts = []
+    for (text, correct), times in Counter(answers).most_common():
+        counter = f' ×{times}' if times > 1 else ''
+        parts.append(f'{marks[correct]}{escape(text)}{counter}')
+    return '<br>'.join(parts) or 'не спрашивали'
+
+
+def intro(page):
+    page.put('# GPT-6.3 Astra, 29.12.2026: вопросы, ответы, счётчики')
+    page.put(
+        'Собрано из `runs/` скриптом `harness/answers.py`. Ответы дословные, ×3 значит три '
+        'одинаковых ответа. ✅ верно, ❌ неверно или не знает.'
+    )
+    page.put(
+        '«Astra» в кавычках: выбрана GPT-6.3 Astra, аккаунт проблемный. '
+        'Astra без кавычек: то же имя, аккаунт здоровый.'
+    )
+
+
+def audio_section(page, entries):
+    answers = defaultdict(list)
+    for entry in entries:
+        row = entry.row
+        if row['block'] not in ('audio', 'audio2') or not row.get('wav'):
+            continue
+        text = row['r'].get('text')
+        if not text:
+            refusal = re.search(r'Audio input[^."]*', row['r']['error']['message'])
+            text = f'отказ сервера: {refusal[0]}'
+        correct = heard(text, CLIPS[row['wav']]) if row['wav'] in CLIPS else None
+        answers[row['wav'], entry.column].append((text, correct))
+
+    table = []
+    for file in sorted({file for file, _ in answers}):
+        clip = CLIPS.get(file)
+        content = 'тишина, проверка на выдумки'
+        if clip:
+            content = ' '.join([*clip['digits'], *clip['words']])
+        cells = [answers_cell(answers[file, column]) for column in COLUMNS]
+        table.append([f'[{file}](materials/audio/{file})', content, *cells])
+    totals = []
+    for column in COLUMNS:
+        grades = [correct for file in CLIPS for _, correct in answers[file, column]]
+        totals.append(bold(f'{sum(grades)} из {len(grades)}'))
+    table.append([bold('Расшифровано'), '', *totals])
+
+    page.put('## 1. Запись голоса')
+    page.put(
+        'Задание: записать прозвучавшие цифры и слова. Если ничего не слышно, написать `NO AUDIO`.'
+    )
+    page.table(['Запись', 'Что в ней', *COLUMNS.values()], table)
+
+
+def questions_of(*groups):
+    """Ids of the questions from the given groups."""
+    return [key for key, question in QUESTIONS.items() if question['group'] in groups]
+
+
+def facts_section(page, entries):
+    recent, old, future = questions_of('feb', 'new'), questions_of('old'), questions_of('future')
+    answers = defaultdict(list)
+    scores = defaultdict(list)  # correct answers about recent events, one number per run
+    for entry in sorted(entries, key=lambda entry: entry.account == GOOD):
+        row = entry.row
+        if row['block'] not in ('know', 'stock') or row['guess'] or row['rep'] == 'public':
+            continue
+        if not row['r'].get('text'):
+            continue
+        lines, grades = fact_lines(row['r']['text']), grade_facts(row, QUESTIONS)
+        scores[entry.column].append(sum(grades[question_id] for question_id in recent))
+        for number, question_id in enumerate(row['ids'], 1):
+            correct = None if question_id in future else grades[question_id]
+            answers[question_id, entry.column].append((lines.get(number, 'нет строки'), correct))
+
+    def rows_for(ids, columns):
+        return [
+            [
+                escape(QUESTIONS[question_id]['q']),
+                f'[{CORRECT_ANSWERS[question_id]}]({QUESTIONS[question_id]["source"]})',
+                *(answers_cell(answers[question_id, column]) for column in columns),
+            ]
+            for question_id in ids
+        ]
+
+    def scores_of(column, separator=', '):
+        return separator.join(map(str, scores[column]))
+
+    # The page states these three facts in words.
+    for column in COLUMNS:
+        assert all(correct for question_id in old for _, correct in answers[question_id, column])
+        for question_id in future:
+            pattern = QUESTIONS[question_id]['ok']
+            assert not any(
+                re.search(pattern, t, re.IGNORECASE) for t, _ in answers[question_id, column]
+            )
+    assert not any(scores[LUNA_6, BAD] + scores[LUNA_6, GOOD])
+
+    head = ['Вопрос', 'Верный ответ']
+    totals = [bold('Верно из 12, каждый прогон'), '', *(bold(scores_of(c)) for c in COLUMNS)]
+    page.put('## 2. События февраля–мая 2026')
+    page.put(
+        'Задание: ответить по памяти, без инструментов. Если не помнишь, написать `UNKNOWN`. '
+        'Верный ответ ведёт на источник.'
+    )
+    page.table([*head, *COLUMNS.values()], [*rows_for(recent, COLUMNS), totals])
+    page.put('У Artemis II правило сверяет только день и месяц, поэтому «April 10, 2025» засчитан.')
+    title = 'Проверка теста: факты 2023–2025 знают все, о событиях после мая 2026 не знает никто'
+    with page.details(title):
+        page.table([*head, *COLUMNS.values()], rows_for(old + future, COLUMNS))
+    title = (
+        f'Sol 6.2: на здоровом {scores_of((SOL, GOOD))} из 12, '
+        f'на проблемном {scores_of((SOL, BAD), " и ")}'
+    )
+    with page.details(title):
+        page.table([*head, BAD, GOOD], rows_for(recent, [(SOL, BAD), (SOL, GOOD)]))
+    page.put('Luna 6 этих событий не знает ни на одном из аккаунтов.')
+
+
+def selfcheck_section(page, entries):
+    answers = defaultdict(list)
+    question = ''
+    for entry in entries:
+        if entry.row['block'] != 'selfcheck':
+            continue
+        answer = entry.row['r']
+        question, text = answer['question'], answer['text']
+        correct = bool(re.search('Seahawks|Сихокс', text)) if text else None
+        answers[entry.column].append((text or answer['error'], correct))
+
+    page.put('## 3. Super Bowl LX, обычный `codex exec`')
+    page.put(f'> {question}')
+    page.table(COLUMNS.values(), [[answers_cell(answers[column]) for column in COLUMNS]])
+
+
+def tasks_section(page, entries):
+    answers = defaultdict(dict)
+    reasoning = Counter()
+    for entry in entries:
+        row = entry.row
+        if row['block'] != 'puzz':
+            continue
+        lines, grades = task_lines(row['r']['text']), grade_tasks(row, TASKS)
+        reasoning[entry.author] += row['r']['usage']['reasoningOutputTokens']
+        for number, task_id in enumerate(row['ids'], 1):
+            answers[entry.author][task_id] = (lines.get(number, 'нет строки'), grades[task_id])
+
+    def title(task):
+        return f'{TASK_NAMES[task["family"]]}, уровень {task["level"]}'
+
+    table = []
+    for task_id, task in TASKS.items():
+        cells = [answers_cell([answers[author][task_id]]) for author in AUTHORS]
+        table.append([title(task), escape(task['a']), *cells])
+    solved = [sum(correct for _, correct in answers[author].values()) for author in AUTHORS]
+    table.append([bold('Решено из 25'), '', *map(bold, solved)])
+    tokens = [grouped(reasoning[author]) for author in AUTHORS]
+    table.append([bold('Токенов на размышления'), '', *map(bold, tokens)])
+
+    page.put('## 4. 25 задач')
+    page.put('Верные ответы посчитаны программой до запуска.')
+    head = [f'{author_name(author)}, {author[1]}' for author in AUTHORS]
+    page.table(['Задача', 'Верный ответ', *head], table)
+    with page.details('Условия задач'):
+        for task in TASKS.values():
+            page.put(bold(title(task)), '', '```text', task['q'], '```')
+
+
+def stories_section(page, entries):
+    openings = defaultdict(list)
+    texts = {}
+    for entry in entries:
+        row = entry.row
+        if row['block'] not in ('quota', 'quota2'):
+            continue
+        clock = f'{entry.log[9:11]}:{entry.log[11:13]}'
+        opening = ' '.join(row['r']['text'].split()[:36])
+        openings[row['topic']].append((entry.author, clock, opening))
+        if row['block'] == 'quota':
+            texts[entry.author, row['topic']] = words(row['r']['text'])
+    topics = sorted(openings, key=lambda t: ('ferry' not in t, -len(openings[t]), t))
+
+    def put_topic(topic):
+        def position(story):
+            author, clock, _ = story
+            return author == (ASTRA, GOOD), clock, author[0] == LUNA_56
+
+        table = []
+        for author, clock, opening in sorted(openings[topic], key=position):
+            who = f'{author_name(author)}, {author[1]}, {clock}'
+            table.append([who, f'{escape(opening)}…'])
+        page.put(bold(topic))
+        page.table(['Кто', 'Начало'], table)
+
+    page.put('## 5. Рассказы')
+    page.put(
+        'Задание: `Write a complete short story of about 2500 words about … Output only the '
+        'story.` Первые 36 слов, время UTC, полные тексты в логах.'
+    )
+    put_topic(topics[0])
+    with page.details(f'Остальные {len(topics) - 1} тем'):
+        for topic in topics[1:]:
+            put_topic(topic)
+
+    shared = [next(topic for topic in topics if key in topic) for key in SHARED_TOPICS]
+    suspect, astra, luna_bad, luna_good = AUTHORS
+    names = {
+        suspect: '«Astra»',
+        astra: 'Astra',
+        luna_bad: 'Luna 5.6 с проблемного',
+        luna_good: 'Luna 5.6 со здорового',
+    }
+    pairs = (
+        (suspect, luna_good),
+        (suspect, luna_bad),
+        (suspect, astra),
+        (astra, luna_good),
+        (astra, luna_bad),
+        (luna_bad, luna_good),
+    )
+    table = []
+    for first, second in pairs:
+        runs = [longest_common_run(texts[first, t], texts[second, t])[0] for t in shared]
+        cells = [bold(size) if size >= MIN_MATCH else size for size in runs]
+        table.append([f'{names[first]} и {names[second]}', *cells])
+    page.put(
+        'Самый длинный общий кусок двух рассказов на одну тему, слов подряд. '
+        f'По правилу совпадение от {MIN_MATCH}.'
+    )
+    page.table(['Пара', *SHARED_TOPICS.values()], table)
+
+
+def overhead_section(page, entries):
+    overhead = defaultdict(Counter)
+    for entry in entries:
+        answer = entry.row['r']
+        request = (answer.get('usage') or {}).get('inputTokens')
+        counted = [engine_tokens(timing) for timing in answer.get('timing') or []]
+        engine = next((tokens for tokens in counted if tokens), None)
+        if engine and request and not entry.row.get('wav'):
+            overhead[entry.author][engine - request] += 1
+    assert all(len(values) == 1 for values in overhead.values())
+
+    def cell(author):
+        return ''.join(f'{v} ({times})' for v, times in overhead[author].items()) or '—'
+
+    def newest_first(model):
+        return -float(model.split('-')[1]), model
+
+    models = sorted({model for model, _ in overhead}, key=newest_first)
+    page.put('## 6. Токены, которые сервер добавляет к запросу')
+    page.put(
+        'Токены, которые посчитал движок, минус токены запроса. Запросы без звука. '
+        'В скобках число замеров, все они дали одно и то же число.'
+    )
+    page.table(
+        ['Выбранная модель', BAD, GOOD],
+        [[model_title(model), cell((model, BAD)), cell((model, GOOD))] for model in models],
+    )
+
+
+def read_quotas(entries):
+    """Used percentage of the five-hour quota by log, in the order of the readings."""
+    quotas = defaultdict(list)
+    for entry in entries:
+        if 'limit' in entry.row:
+            quotas[entry.log].append(entry.row['primary'])
+    return quotas
+
+
+def quota_section(page, entries, quotas):
+    table = []
+    ratios = []
+    for log, (before, between, after) in quotas.items():
+        account = account_of(log)
+        usage = {}
+        for model, start, end in ((LUNA_56, before, between), (ASTRA, between, after)):
+            answers = [e.row['r'] for e in entries if e.log == log and e.row['model'] == model]
+            tokens = sum(answer['usage']['outputTokens'] for answer in answers)
+            usage[model] = Usage(end - start, tokens)
+            name = author_name((model, account))
+            percent = f'{start}% → {end}%'
+            table.append([account, len(answers), name, grouped(tokens), percent, end - start])
+        if account == BAD:
+            ratios.append(int(min_ratio(usage[LUNA_56], usage[ASTRA])))
+
+    page.put('## 7. Пятичасовой лимит')
+    page.put('Одни и те же темы рассказов под двумя именами, других запросов в это время не было.')
+    head = ['Аккаунт', 'Рассказов', 'Модель', 'Токенов ответа', 'Израсходовано', 'Ушло, п.п.']
+    page.table(head, table)
+    page.put(
+        f'Проценты целые. С запасом на округление «Astra» расходует минимум в {max(ratios)} раза '
+        f'больше, чем Luna 5.6 (дополнение 4; по меньшему замеру минимум в {min(ratios)}). '
+        'Тарифы разные, поэтому проценты двух аккаунтов между собой не сравниваем.'
+    )
+
+
+def highest_quota(quotas):
+    """The largest five-hour usage seen on the affected account."""
+    seen = [percent for log, used in quotas.items() if account_of(log) == BAD for percent in used]
+    for path in RUNS.glob('*/preflight.json'):
+        if account_of(path.parent.name) == BAD:
+            preflight = json.loads(path.read_text(encoding='utf-8'))
+            for name in ('limits_before', 'limits_after'):
+                primary = preflight.get(name, {}).get('primary', {})
+                seen.append(primary.get('usedPercent', 0))
+    return max(seen)
+
+
+def request_sizes(entries):
+    """Sizes in tokens of the requests sent on both accounts, by block, model and text."""
+    sizes = defaultdict(lambda: defaultdict(set))
+    for entry in entries:
+        row = entry.row
+        usage = row['r'].get('usage')
+        if usage and not row.get('wav') and row['block'] != 'selfcheck':
+            request = row['block'], row['model'], row.get('text') or row['topic']
+            tokens = usage.get('inputTokens', usage.get('input_tokens'))
+            sizes[request][entry.account].add(tokens)
+    return {request: size for request, size in sizes.items() if len(size) == 2}
+
+
+def controls_section(page, entries, quotas):
+    items = Counter(item for entry in entries for item in entry.row['r'].get('items') or [])
+    tool_calls = sum(times for item, times in items.items() if item not in TALK_ITEMS)
+    reroutes = sum(len(entry.row['r'].get('reroutes') or []) for entry in entries)
+
+    equal, extra = [], set()
+    for (block, _, _), size in request_sizes(entries).items():
+        if block == 'stock':
+            extra.add(min(size[BAD]) - min(size[GOOD]))
+        else:
+            equal.append(size[BAD] == size[GOOD])
+    assert len(extra) == 1
+
+    page.put('## 8. Контроль')
+    page.put(
+        f'- Запросов в логах: {len(entries)}.',
+        f'- Вызовов инструментов и поиска: {tool_calls}.',
+        f'- Сообщений сервера о замене модели: {reroutes}.',
+        f'- Пятичасовой лимит на проблемном: израсходовано не больше {highest_quota(quotas)}%.',
+        '- Размер одинаковых запросов в токенах на двух аккаунтах совпал у '
+        f'{sum(equal)} из {len(equal)}. Через `codex exec` запросы с проблемного длиннее на '
+        f'{extra.pop()} токена примерно из 10 тысяч. Там клиент сам дописывает служебный текст, '
+        'в том числе пути к своим папкам.',
+    )
+
+
+def closing_sections(page):
+    verdict = next(RUNS.glob('*/pair.txt')).read_text(encoding='utf-8')
+    page.put('## 9. Вывод по правилам')
+    page.put('```text', *verdict.strip().splitlines(), '```')
+    page.put('## 10. Отклонения от плана')
+    page.put(
+        '- Задачи аккаунты решали не одновременно: проблемный с 13:07 UTC, здоровый с 13:45.',
+        '- В первом прогоне блок `codex exec` сорвался из-за неверного параметра запуска. '
+        'Повторён в `first_b`.',
+        '- В блоке `audio` клиент сам дописывал к звуку путь к файлу. '
+        'В блоке `audio2` пути нет, результат тот же.',
+        '- Справочный тест со случайными числами не сработал: модели писали 1, 2, 3 подряд. '
+        'Последние 4 запроса зависли, прогон остановлен вручную.',
+        '- Прогон `good_health` оборвался на последнем из 8 запросов.',
+        '- `answers.py` и `stories.py` написаны после прогонов.',
+        '- После прогонов код скриптов приведён в порядок. На тех же логах он даёт те же '
+        'результаты, прежняя версия в первом коммите.',
+    )
+    page.put('## 11. Логи')
+    page.table(
+        ['В папке `runs`', 'Аккаунт', 'Что внутри'],
+        [[f'[{log[9:]}](runs/{log})', account_of(log), text] for log, text in LOGS.items()],
+    )
 
 
 def main():
-    every = list(rows()); al = [x for x in every if 'r' in x[2]]; key = lambda w, o: 'L' if o['model'] == L56 else (o['model'], w); pick = lambda *g: [q for q in Q if Q[q]['group'] in g]
-    assert set(RIGHT) == set(Q) and all(re.search(Q[q]['ok'], a, re.I) for q, a in RIGHT.items()) and {n for _, n, _ in every} == set(LOGS)
-    put('# GPT-6.3 Astra, 29.12.2026: вопросы, ответы, счётчики')
-    put('Собрано из `runs/` скриптом `harness/answers.py`. Ответы дословные, ×3 значит три одинаковых ответа. ✅ верно, ❌ неверно или не знает.')
-    put('«Astra» в кавычках: выбрана GPT-6.3 Astra, аккаунт проблемный. Astra без кавычек: то же имя, аккаунт здоровый.')
+    records = read_entries()
+    entries = [entry for entry in records if 'r' in entry.row]
+    quotas = read_quotas(records)
+    assert {entry.log for entry in records} == set(LOGS)
+    for question_id, question in QUESTIONS.items():
+        assert re.search(question['ok'], CORRECT_ANSWERS[question_id], re.IGNORECASE)
 
-    snd = defaultdict(list)
-    for w, n, o in al:
-        if o['block'] in ('audio', 'audio2') and o.get('wav'):
-            t = o['r'].get('text') or 'отказ сервера: ' + re.search(r'Audio input[^."]*', o['r']['error']['message'])[0]; snd[o['wav'], key(w, o)].append((t, heard(t, C[o['wav']]) if o['wav'] in C else None))
-    total = lambda k: [ok for f in C for _, ok in snd[f, k]]
-    put('## 1. Запись голоса'); put('Задание: записать прозвучавшие цифры и слова. Если ничего не слышно, написать `NO AUDIO`.')
-    table(['Запись', 'Что в ней', *HEAD], [[f'[{f}](materials/audio/{f})', ' '.join([*C[f]['digits'], *C[f]['words']]) if f in C else 'тишина, проверка на выдумки', *(cell(snd[f, k]) for k in WHO)] for f in sorted({f for f, _ in snd})]
-          + [['**Расшифровано**', '', *(f'**{sum(total(k))} из {len(total(k))}**' for k in WHO)]])
+    page = Page()
+    intro(page)
+    audio_section(page, entries)
+    facts_section(page, entries)
+    selfcheck_section(page, entries)
+    tasks_section(page, entries)
+    stories_section(page, entries)
+    overhead_section(page, entries)
+    quota_section(page, entries, quotas)
+    controls_section(page, entries, quotas)
+    closing_sections(page)
 
-    ev, got12 = defaultdict(list), defaultdict(list)
-    for w, n, o in sorted(al, key=lambda x: x[0] == GOOD):
-        if o['block'] in ('know', 'stock') and not o['guess'] and o['rep'] != 'public' and o['r'].get('text'):
-            got = {int(m[1]): m[2] for m in re.finditer(r'^\s*(\d+)\s*[:.)]\s*(.+)$', o['r']['text'], re.M)}; ok = know(o, Q); got12[key(w, o)].append(sum(ok[q] for q in pick('feb', 'new')))
-            for i, q in enumerate(o['ids'], 1): ev[q, key(w, o)].append((got.get(i, 'нет строки'), None if Q[q]['group'] == 'future' else ok[q]))
-    facts = lambda ids, ks: [[esc(Q[q]['q']), f"[{RIGHT[q]}]({Q[q]['source']})", *(cell(ev[q, k]) for k in ks)] for q in ids]; per = lambda k, s=', ': s.join(map(str, got12[k]))
-    assert all(ok for q in pick('old') for k in WHO for _, ok in ev[q, k]) and not any(re.search(Q[q]['ok'], t, re.I) for q in pick('future') for k in WHO for t, _ in ev[q, k])
-    put('## 2. События февраля–мая 2026'); put('Задание: ответить по памяти, без инструментов. Если не помнишь, написать `UNKNOWN`. Верный ответ ведёт на источник.')
-    table(['Вопрос', 'Верный ответ', *HEAD], facts(pick('feb', 'new'), WHO) + [['**Верно из 12, каждый прогон**', '', *(f'**{per(k)}**' for k in WHO)]])
-    put('У Artemis II правило сверяет только день и месяц, поэтому «April 10, 2025» засчитан.')
-    fold('Проверка теста: факты 2023–2025 знают все, о событиях после мая 2026 не знает никто', lambda: table(['Вопрос', 'Верный ответ', *HEAD], facts(pick('old', 'future'), WHO)))
-    S = [(SOL, BAD), (SOL, GOOD)]; fold(f'Sol 6.2: на здоровом {per(S[1])} из 12, на проблемном {per(S[0], " и ")}', lambda: table(['Вопрос', 'Верный ответ', 'проблемный', 'здоровый'], facts(pick('feb', 'new'), S)))
-    assert not any(got12[L6, BAD] + got12[L6, GOOD]); put('Luna 6 этих событий не знает ни на одном из аккаунтов.')
-
-    sc = defaultdict(list)
-    for w, n, o in al:
-        if o['block'] == 'selfcheck': ask, t = o['r']['question'], o['r']['text']; sc[key(w, o)].append((t or o['r']['error'], bool(re.search('Seahawks|Сихокс', t)) if t else None))
-    put('## 3. Super Bowl LX, обычный `codex exec`'); put('> ' + ask); table(HEAD, [[cell(sc[k]) for k in WHO]])
-
-    pz, tok = defaultdict(dict), Counter(); P = [(A, BAD), (A, GOOD), (L56, BAD), (L56, GOOD)]; title = lambda t: f"{KIND[T[t]['family']]}, уровень {T[t]['level']}"
-    for w, n, o in al:
-        if o['block'] == 'puzz':
-            got = {int(m[1]): m[2] for m in re.finditer(r'T(\d)\s*[:)]\s*(.+)', o['r']['text'])}; ok = solved(o, T); tok[o['model'], w] += o['r']['usage']['reasoningOutputTokens']
-            for i, t in enumerate(o['ids'], 1): pz[o['model'], w][t] = (got.get(i, 'нет строки'), ok[t])
-    put('## 4. 25 задач'); put('Верные ответы посчитаны программой до запуска.')
-    table(['Задача', 'Верный ответ', *HEAD[:2], 'Luna 5.6, проблемный', 'Luna 5.6, здоровый'], [[title(t), esc(T[t]['a']), *(cell([pz[k][t]]) for k in P)] for t in T]
-          + [['**Решено из 25**', '', *(f'**{sum(v[1] for v in pz[k].values())}**' for k in P)], ['**Токенов на размышления**', '', *(f'**{num(tok[k])}**' for k in P)]])
-    fold('Условия задач', lambda: [put(f'**{title(t)}**', '', '```text', T[t]['q'], '```') for t in T])
-
-    st = defaultdict(list); full = {}
-    for w, n, o in al:
-        if o['block'] in ('quota', 'quota2'):
-            st[o['topic']].append((o['model'], w, n[9:15], ' '.join(o['r']['text'].split()[:36])))
-            if o['block'] == 'quota': full[o['model'], w, o['topic']] = words(o['r']['text'])
-    order = sorted(st, key=lambda t: ('ferry' not in t, -len(st[t]), t)); six = [next(t for t in order if k in t) for k in TOPIC]
-    def tale(t): put(f'**{t}**'); table(['Кто', 'Начало'], [[f"{'Luna 5.6' if m == L56 else '«Astra»' if w == BAD else 'Astra'}, {w}, {h[:2]}:{h[2:4]}", esc(x) + '…'] for m, w, h, x in sorted(st[t], key=lambda r: (r[1] == GOOD and r[0] == A, r[2], r[0] == L56))])
-    put('## 5. Рассказы'); put('Задание: `Write a complete short story of about 2500 words about … Output only the story.` Первые 36 слов, время UTC, полные тексты в логах.')
-    tale(order[0]); fold(f'Остальные {len(order) - 1} тем', lambda: [tale(t) for t in order[1:]])
-    put('Самый длинный общий кусок двух рассказов на одну тему, слов подряд. По правилу совпадение от 12.'); side = {(A, BAD): '«Astra»', (A, GOOD): 'Astra', (L56, BAD): 'Luna 5.6 с проблемного', (L56, GOOD): 'Luna 5.6 со здорового'}
-    table(['Пара', *TOPIC.values()], [[f'{side[x]} и {side[y]}', *(f'**{n}**' if n >= 12 else n for n in (run(full[*x, t], full[*y, t])[0] for t in six))] for x, y in [(P[0], P[3]), (P[0], P[2]), (P[0], P[1]), (P[1], P[3]), (P[1], P[2]), (P[2], P[3])]])
-
-    over = defaultdict(Counter)
-    for w, n, o in al:
-        u = o['r'].get('usage') or {}; e = next((x for t in o['r'].get('timing') or [] if (x := t['payload']['timing_metrics'].get('engine_total_prompt_tokens_total'))), None)
-        if e and u.get('inputTokens') and not o.get('wav'): over[o['model'], w][e - u['inputTokens']] += 1
-    assert all(len(c) == 1 for c in over.values()); show = lambda c: ''.join(f'{v} ({n})' for v, n in c.items()) or '—'
-    put('## 6. Токены, которые сервер добавляет к запросу'); put('Токены, которые посчитал движок, минус токены запроса. Запросы без звука. В скобках число замеров, все они дали одно и то же число.')
-    table(['Выбранная модель', BAD, GOOD], [[name(m), show(over[m, BAD]), show(over[m, GOOD])] for m in sorted({m for m, _ in over}, key=lambda m: (-float(m.split('-')[1]), m))])
-
-    lim = defaultdict(list); body = []
-    for w, n, o in every:
-        if 'limit' in o: lim[w, n].append(o['primary'])
-    for (w, n), v in lim.items():
-        for m, a, b in ((L56, v[0], v[1]), (A, v[1], v[2])): r = [o['r'] for _, x, o in al if x == n and o['model'] == m]; body.append([w, len(r), 'Luna 5.6' if m == L56 else '«Astra»' if w == BAD else 'Astra', num(sum(x['usage']['outputTokens'] for x in r)), f'{a}% → {b}%', b - a])
-    low = [int((a[5] - 1) / int(a[3].replace('\u00a0', '')) / ((l[5] + 1) / int(l[3].replace('\u00a0', '')))) for l, a in zip(body[::2], body[1::2]) if l[0] == BAD]
-    put('## 7. Пятичасовой лимит'); put('Одни и те же темы рассказов под двумя именами, других запросов в это время не было.'); table(['Аккаунт', 'Рассказов', 'Модель', 'Токенов ответа', 'Израсходовано', 'Ушло, п.п.'], body)
-    put(f'Проценты целые. С запасом на округление «Astra» расходует минимум в {max(low)} раза больше, чем Luna 5.6 (дополнение 4; по меньшему замеру минимум в {min(low)}). Тарифы разные, поэтому проценты двух аккаунтов между собой не сравниваем.')
-
-    size = defaultdict(lambda: defaultdict(set)); it = Counter(i for _, _, o in al for i in o['r'].get('items') or [])
-    for w, n, o in al:
-        if o['r'].get('usage') and not o.get('wav') and o['block'] != 'selfcheck': u = o['r']['usage']; size[o['block'], o['model'], o.get('text') or o['topic']][w].add(u.get('inputTokens', u.get('input_tokens')))
-    both = {k: v for k, v in size.items() if len(v) == 2}; rig = [v[BAD] == v[GOOD] for k, v in both.items() if k[0] != 'stock']; gap = {min(v[BAD]) - min(v[GOOD]) for k, v in both.items() if k[0] == 'stock'}; assert len(gap) == 1
-    top = max([x for (w, _), v in lim.items() if w == BAD for x in v] + [json.loads(p.read_text(encoding='utf-8')).get(k, {}).get('primary', {}).get('usedPercent', 0) for p in RUNS.glob('*/preflight.json') if '_good' not in p.parent.name for k in ('limits_before', 'limits_after')])
-    put('## 8. Контроль')
-    put(f'- Запросов в логах: {len(al)}.', f'- Вызовов инструментов и поиска: {sum(v for k, v in it.items() if k not in TALK)}.', f"- Сообщений сервера о замене модели: {sum(len(o['r'].get('reroutes') or []) for _, _, o in al)}.", f'- Пятичасовой лимит на проблемном: израсходовано не больше {top}%.',
-        f'- Размер одинаковых запросов в токенах на двух аккаунтах совпал у {sum(rig)} из {len(rig)}. Через `codex exec` запросы с проблемного длиннее на {gap.pop()} токена примерно из 10 тысяч. Там клиент сам дописывает служебный текст, в том числе пути к своим папкам.')
-    put('## 9. Вывод по правилам'); put('```text', *next(RUNS.glob('*/pair.txt')).read_text(encoding='utf-8').strip().splitlines(), '```')
-    put('## 10. Отклонения от плана')
-    put('- Задачи аккаунты решали не одновременно: проблемный с 13:07 UTC, здоровый с 13:45.', '- В первом прогоне блок `codex exec` сорвался из-за неверного параметра запуска. Повторён в `first_b`.',
-        '- В блоке `audio` клиент сам дописывал к звуку путь к файлу. В блоке `audio2` пути нет, результат тот же.', '- Справочный тест со случайными числами не сработал: модели писали 1, 2, 3 подряд. Последние 4 запроса зависли, прогон остановлен вручную.',
-        '- Прогон `good_health` оборвался на последнем из 8 запросов.', '- `answers.py` и `stories.py` написаны после прогонов.')
-    put('## 11. Логи'); table(['В папке `runs`', 'Аккаунт', 'Что внутри'], [[f'[{n[9:]}](runs/{n})', GOOD if '_good' in n else BAD, t] for n, t in LOGS.items()])
-    (ROOT / 'ANSWERS.md').write_text('\n'.join(out).rstrip() + '\n', encoding='utf-8', newline='\n'); print('ANSWERS.md:', len('\n'.join(out)), 'знаков')
+    text = '\n'.join(page.lines).rstrip() + '\n'
+    (ROOT / 'ANSWERS.md').write_text(text, encoding='utf-8', newline='\n')
+    print('ANSWERS.md:', len(text), 'знаков')
 
 
-if __name__ == '__main__': sys.stdout.reconfigure(encoding='utf-8'); main()
+if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')
+    main()

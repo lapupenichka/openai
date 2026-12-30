@@ -1,92 +1,265 @@
-"""Thin wrapper around the official `codex app-server` (JSON-RPC over stdio).
+"""Thin wrapper around the official Codex client: `codex app-server` and `codex exec`.
 
-Credentials are never read or written here: Codex handles authentication itself.
-Everything that reaches the logs goes through clean().
+The app server speaks JSON-RPC over stdio. Credentials are never read or written here:
+Codex handles authentication itself. Everything that reaches the logs goes through clean().
 """
-import base64, json, os, queue, re, subprocess, threading, time
+
+import base64
+import json
+import os
+import queue
+import re
+import subprocess
+import threading
+import time
 from pathlib import Path
+from typing import NamedTuple
 
-CUT = [(re.compile(r'eyJ[\w-]{8,}\.[\w-]+\.[\w-]+'), '<jwt>'), (re.compile(r'(?i)bearer\s+[\w.\-]+'), 'Bearer <cut>'), (re.compile(r'\bsk-[\w-]{8,}'), '<key>'),
-       (re.compile(r'[\w.+-]+@[\w-]+\.[\w.-]+'), '<email>'), (re.compile(r'\b(user|org|acct|account|workspace)-[A-Za-z0-9]{10,}'), r'\1-<cut>'),
-       (re.compile(r'(?i)("?(?:chatgpt_?account_?id|account_?id|user_?id|email)"?\s*[:=]\s*\\?")[^"\\]+'), r'\1<cut>')]
+from common import clean, utc_now
+
+# The client must not inherit keys, proxies or Codex settings of the current user.
+PRIVATE_ENV = re.compile(r'(?i)api_?key|token|secret|openai|codex|anthropic|proxy')
 
 
-def clean(s):
-    for rx, to in CUT: s = rx.sub(to, s)
-    return s
+def child_env(codex_home):
+    """Environment for the client process."""
+    env = {name: value for name, value in os.environ.items() if not PRIVATE_ENV.search(name)}
+    env['CODEX_HOME'] = str(codex_home)
+    return env
+
+
+def config_args(settings):
+    """`-c key=value` for every setting."""
+    return [arg for setting in settings for arg in ('-c', setting)]
+
+
+class ExecResult(NamedTuple):
+    text: str
+    items: list
+    usage: dict | None
+    stderr: str
+
+
+def run_exec(exe, home, workdir, model, prompt, settings=(), timeout=240):
+    """Send one prompt through plain `codex exec`, ignoring user settings and rules."""
+    command = [exe, 'exec', '--json', '--ephemeral', '--skip-git-repo-check']
+    command += ['--ignore-user-config', '--ignore-rules', '-s', 'read-only', '-m', model]
+    command += [*config_args(settings), '-']
+    process = subprocess.run(
+        command,
+        input=prompt.encode(),
+        env=child_env(home),
+        cwd=workdir,
+        capture_output=True,
+        timeout=timeout,
+    )
+    lines = process.stdout.decode('utf-8', 'replace').splitlines()
+    events = [json.loads(line) for line in lines if line.startswith('{')]
+    items = [event['item'] for event in events if event.get('type') == 'item.completed']
+    messages = [item.get('text', '') for item in items if item.get('type') == 'agent_message']
+    usage = [event.get('usage') for event in events if event.get('type') == 'turn.completed']
+    return ExecResult(
+        text=messages[-1] if messages else '',
+        items=items,
+        usage=usage[0] if usage else None,
+        stderr=process.stderr.decode('utf-8', 'replace'),
+    )
+
+
+def parse_timing(line):
+    """Timing record that the client prints to stderr after every response."""
+    try:
+        fields = json.loads(line).get('fields', {})
+        return {
+            'thread': fields.get('thread_id'),
+            'turn': fields.get('turn_id'),
+            'model': fields.get('model'),
+            'warmup': fields.get('warmup'),
+            'payload': json.loads(fields.get('payload', '{}')),
+        }
+    except ValueError:
+        return {'unparsed': clean(line)[:4000]}
+
+
+def user_input(text, wav=None, inline=False):
+    """Text plus an optional recording, sent as a local file path or as inline data."""
+    parts = [{'type': 'text', 'text': text, 'text_elements': []}]
+    if wav and inline:
+        data = base64.b64encode(Path(wav).read_bytes()).decode()
+        parts.append({'type': 'audio', 'url': f'data:audio/wav;base64,{data}'})
+    elif wav:
+        parts.append({'type': 'localAudio', 'path': str(wav)})
+    return parts
+
+
+def record_event(result, method, params):
+    """Add a server notification to the result. Returns True when the turn is over."""
+    if method == 'item/completed':
+        item = params['item']
+        result['items'].append(item.get('type'))
+        if item.get('type') == 'agentMessage':
+            result['text'] = item.get('text', '')
+    elif method == 'thread/tokenUsage/updated':
+        result['usage'] = params['tokenUsage']['last']
+    elif method == 'model/rerouted':
+        fields = ('fromModel', 'toModel', 'reason')
+        result['reroutes'].append({field: params.get(field) for field in fields})
+    elif method in ('warning', 'guardianWarning'):
+        result['warnings'].append(params.get('message'))
+    elif method == 'model/safetyBuffering/updated':
+        ids = ('threadId', 'turnId')
+        result['buffering'].append({k: v for k, v in params.items() if k not in ids})
+    elif method == 'error':
+        result['errors'].append(params.get('error'))
+    elif method == 'turn/completed':
+        result['status'] = params['turn'].get('status')
+        result['error'] = params['turn'].get('error')
+        return True
+    return False
 
 
 class AppServer:
-    def __init__(self, exe, home, workdir, log_path, config=()):
-        env = {k: v for k, v in os.environ.items() if not re.search(r'(?i)api_?key|token|secret|openai|codex|anthropic|proxy', k)}
-        env.update(CODEX_HOME=str(home), RUST_LOG='error,codex_api::responses_websocket_timing=trace', LOG_FORMAT='json')
-        args = [str(exe), 'app-server']
-        for c in config: args += ['-c', c]
-        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=str(workdir))
-        self.lock, self.n, self.wait, self.subs, self.loose, self.timing = threading.Lock(), 0, {}, {}, [], []
+    """A running `codex app-server`; can be shared between threads."""
+
+    def __init__(self, exe, home, workdir, log_path, settings=()):
+        self.lock = threading.Lock()
+        self.last_id = 0
+        self.replies = {}  # request id -> queue for the reply
+        self.threads = {}  # thread id -> queue for its notifications
+        self.loose = []  # messages outside of any known thread
+        self.timing = []
         self.log = open(log_path, 'a', encoding='utf-8')
-        threading.Thread(target=self._out, daemon=True).start(); threading.Thread(target=self._err, daemon=True).start()
-        self.info = self.call('initialize', {'clientInfo': {'name': 'local_test_client', 'title': 'Local test client', 'version': '1.0'}, 'capabilities': {'experimentalApi': True}})
+
+        env = child_env(home)
+        env['RUST_LOG'] = 'error,codex_api::responses_websocket_timing=trace'
+        env['LOG_FORMAT'] = 'json'
+        self.process = subprocess.Popen(
+            [str(exe), 'app-server', *config_args(settings)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            cwd=str(workdir),
+        )
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+
+        client = {'name': 'local_test_client', 'title': 'Local test client', 'version': '1.0'}
+        self.info = self.call(
+            'initialize', {'clientInfo': client, 'capabilities': {'experimentalApi': True}}
+        )
         self._send({'method': 'initialized'})
 
-    def _send(self, m):
-        with self.lock: self.p.stdin.write((json.dumps(m) + '\n').encode()); self.p.stdin.flush()
+    def __enter__(self):
+        return self
 
-    def _out(self):
-        for raw in self.p.stdout:
-            try: m = json.loads(raw)
-            except ValueError: continue
-            if 'id' in m and 'method' not in m: self.wait.pop(m['id'], queue.Queue()).put(m)
-            elif 'id' in m: self._send({'id': m['id'], 'error': {'code': -32000, 'message': 'declined by test client'}}); self.loose.append(m)
+    def __exit__(self, *exc_info):
+        self.close()
+
+    def close(self):
+        try:
+            self.process.stdin.close()
+            self.process.wait(5)
+        except (OSError, subprocess.TimeoutExpired):
+            self.process.kill()
+        self.log.close()
+
+    def _send(self, message):
+        with self.lock:
+            self.process.stdin.write((json.dumps(message) + '\n').encode())
+            self.process.stdin.flush()
+
+    def _read_stdout(self):
+        for line in self.process.stdout:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if 'id' in message and 'method' not in message:
+                self.replies.pop(message['id'], queue.Queue()).put(message)
+            elif 'id' in message:
+                # The server asks for something, e.g. an approval: always decline.
+                error = {'code': -32000, 'message': 'declined by test client'}
+                self._send({'id': message['id'], 'error': error})
+                self.loose.append(message)
             else:
-                q = self.subs.get((m.get('params') or {}).get('threadId'))
-                (q.put(m) if q else self.loose.append(m))
+                thread_id = (message.get('params') or {}).get('threadId')
+                if thread_id in self.threads:
+                    self.threads[thread_id].put(message)
+                else:
+                    self.loose.append(message)
 
-    def _err(self):
-        for raw in self.p.stderr:
-            s = raw.decode('utf-8', 'replace').rstrip()
-            if 'websocket_timing' in s:
-                try:
-                    f = json.loads(s).get('fields', {}); pl = json.loads(f.get('payload', '{}'))
-                    self.timing.append({'thread': f.get('thread_id'), 'turn': f.get('turn_id'), 'model': f.get('model'), 'warmup': f.get('warmup'), 'payload': pl})
-                except ValueError: self.timing.append({'unparsed': clean(s)[:4000]})
-            self.log.write(clean(s) + '\n'); self.log.flush()
+    def _read_stderr(self):
+        for raw in self.process.stderr:
+            line = raw.decode('utf-8', 'replace').rstrip()
+            if 'websocket_timing' in line:
+                self.timing.append(parse_timing(line))
+            self.log.write(clean(line) + '\n')
+            self.log.flush()
 
     def call(self, method, params=None, timeout=90):
-        with self.lock: self.n += 1; i = self.n
-        q = self.wait[i] = queue.Queue(); self._send({'id': i, 'method': method, 'params': params if params is not None else {}})
-        m = q.get(timeout=timeout)
-        if 'error' in m: raise RuntimeError(f"{method}: {clean(json.dumps(m['error'], ensure_ascii=False))[:600]}")
-        return m['result']
+        """Send a request and wait for its result."""
+        with self.lock:
+            self.last_id += 1
+            request_id = self.last_id
+        reply = self.replies[request_id] = queue.Queue()
+        self._send({'id': request_id, 'method': method, 'params': params or {}})
+        message = reply.get(timeout=timeout)
+        if 'error' in message:
+            details = clean(json.dumps(message['error'], ensure_ascii=False))
+            raise RuntimeError(f'{method}: {details[:600]}')
+        return message['result']
 
     def ask(self, model, effort, text, wav=None, base=None, timeout=240, inline=False):
         """Send one request in a new ephemeral thread, with no environment attached."""
-        r = {'model': model, 'effort': effort, 'items': [], 'warnings': [], 'reroutes': [], 'errors': [], 'buffering': [], 'usage': None, 'text': '', 'status': None}
-        p = {'model': model, 'ephemeral': True, 'approvalPolicy': 'never', 'sandbox': 'read-only', 'environments': [], 'config': {'model_reasoning_effort': effort}}
-        if base is not None: p.update(baseInstructions=base, developerInstructions='')
-        t0 = time.time(); r['utc'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t0))
+        started = time.time()
+        result = {
+            'model': model,
+            'effort': effort,
+            'items': [],
+            'warnings': [],
+            'reroutes': [],
+            'errors': [],
+            'buffering': [],
+            'usage': None,
+            'text': '',
+            'status': None,
+            'utc': utc_now(),
+        }
         try:
-            st = self.call('thread/start', p); tid = r['thread'] = st['thread']['id']; r['started_as'] = st.get('model'); q = self.subs[tid] = queue.Queue()
-            inp = [{'type': 'text', 'text': text, 'text_elements': []}] + ([{'type': 'audio', 'url': 'data:audio/wav;base64,' + base64.b64encode(Path(wav).read_bytes()).decode()} if inline else {'type': 'localAudio', 'path': str(wav)}] if wav else [])
-            r['turn'] = self.call('turn/start', {'threadId': tid, 'input': inp, 'effort': effort})['turn']['id']; end = t0 + timeout
-            while True:
-                m = q.get(timeout=max(1, end - time.time())); k, d = m['method'], m['params']
-                if k == 'item/completed':
-                    it = d['item']; r['items'].append(it.get('type'))
-                    if it.get('type') == 'agentMessage': r['text'] = it.get('text', '')
-                elif k == 'thread/tokenUsage/updated': r['usage'] = d['tokenUsage']['last']
-                elif k == 'model/rerouted': r['reroutes'].append({x: d.get(x) for x in ('fromModel', 'toModel', 'reason')})
-                elif k in ('warning', 'guardianWarning'): r['warnings'].append(d.get('message'))
-                elif k == 'model/safetyBuffering/updated': r['buffering'].append({x: v for x, v in d.items() if x not in ('threadId', 'turnId')})
-                elif k == 'error': r['errors'].append(d.get('error'))
-                elif k == 'turn/completed': r['status'] = d['turn'].get('status'); r['error'] = d['turn'].get('error'); break
-        except queue.Empty: r['status'] = 'timeout'
-        except RuntimeError as e: r['status'] = 'rpc_error'; r['error'] = str(e)
-        r['sec'] = round(time.time() - t0, 2); time.sleep(.3)
-        r['timing'] = [t for t in self.timing if t.get('thread') and t.get('thread') == r.get('thread')]
-        return json.loads(clean(json.dumps(r, ensure_ascii=False)))
+            events = self._start_turn(result, user_input(text, wav, inline), base)
+            finished = False
+            while not finished:
+                event = events.get(timeout=max(1, started + timeout - time.time()))
+                finished = record_event(result, event['method'], event['params'])
+        except queue.Empty:
+            result['status'] = 'timeout'
+        except RuntimeError as error:
+            result['status'] = 'rpc_error'
+            result['error'] = str(error)
+        result['sec'] = round(time.time() - started, 2)
 
-    def close(self):
-        try: self.p.stdin.close(); self.p.wait(5)
-        except Exception: self.p.kill()
-        self.log.close()
+        time.sleep(0.3)  # the timing record comes slightly later than the answer
+        thread_id = result.get('thread')
+        result['timing'] = [t for t in self.timing if thread_id and t.get('thread') == thread_id]
+        return json.loads(clean(json.dumps(result, ensure_ascii=False)))
+
+    def _start_turn(self, result, parts, base):
+        """Open a thread, send the input and return the queue of thread events."""
+        params = {
+            'model': result['model'],
+            'ephemeral': True,
+            'approvalPolicy': 'never',
+            'sandbox': 'read-only',
+            'environments': [],
+            'config': {'model_reasoning_effort': result['effort']},
+        }
+        if base is not None:
+            params.update(baseInstructions=base, developerInstructions='')
+        started = self.call('thread/start', params)
+        thread_id = result['thread'] = started['thread']['id']
+        result['started_as'] = started.get('model')
+        events = self.threads[thread_id] = queue.Queue()
+        turn = {'threadId': thread_id, 'input': parts, 'effort': result['effort']}
+        result['turn'] = self.call('turn/start', turn)['turn']['id']
+        return events

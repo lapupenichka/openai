@@ -2,23 +2,65 @@
 
 Usage: python stories_pair.py AFFECTED_RUN_DIR HEALTHY_RUN_DIR
 """
-import itertools, json, sys
+
+import sys
+from itertools import combinations
 from pathlib import Path
-from stories import run, words
 
-A, L, MIN = 'gpt-6.3-astra', 'gpt-5.6-luna', 12
+from common import ASTRA, LUNA_56, read_jsonl
+from stories import longest_common_run, words
 
-
-def load(d): return {(r['model'], r['topic']): r['r']['text'] for r in map(json.loads, open(Path(d) / 'raw.jsonl', encoding='utf-8')) if 'r' in r and r['r']['status'] == 'completed'}
-
-
-def main(b, g):
-    B, G = load(b), load(g); tp = list(dict.fromkeys(t for _, t in B)); S = {'«Astra» проблемного': (B, A), 'Luna проблемного': (B, L), 'Astra здорового': (G, A), 'Luna здорового': (G, L)}; n = {}
-    print(f'Самый длинный общий кусок рассказов на одну тему, слов подряд. Совпадение: от {MIN}.\nТемы: {"; ".join(tp)}\n')
-    for x, y in itertools.combinations(S, 2):
-        r = [run(words(S[x][0].get((S[x][1], t), '')), words(S[y][0].get((S[y][1], t), ''))) for t in tp]; n[x, y] = sum(k >= MIN for k, _ in r); print(f'{x:21} и {y:18} {[k for k, _ in r]}  совпадений {n[x, y]} из {len(tp)}'); [print(f'      "{s}"') for k, s in r if k >= MIN]
-    q, p, a, l = S; luna, real, clean = n[q, l], n[q, a], n[p, a] == 0 and n[a, l] == 0
-    print('\nПО ПРАВИЛУ:', 'ПИШЕТ КАК LUNA 5.6, А НЕ КАК НАСТОЯЩАЯ ASTRA' if luna and not real and clean else 'ПИШЕТ КАК НАСТОЯЩАЯ ASTRA' if real and not luna and clean else 'НЕЯСНО')
+MIN_MATCH = 12  # words in a row
+AUTHORS = ('«Astra» проблемного', 'Luna проблемного', 'Astra здорового', 'Luna здорового')
 
 
-if __name__ == '__main__': sys.stdout.reconfigure(encoding='utf-8'); main(*sys.argv[1:3])
+def load_stories(folder):
+    """Completed stories by model and topic."""
+    return {
+        (row['model'], row['topic']): row['r']['text']
+        for row in read_jsonl(Path(folder) / 'raw.jsonl')
+        if 'r' in row and row['r']['status'] == 'completed'
+    }
+
+
+def conclude(matches):
+    """`matches` holds the number of matching topics for every pair of authors."""
+    suspect, luna_affected, astra, luna_healthy = AUTHORS
+    like_luna = matches[suspect, luna_healthy] > 0
+    like_astra = matches[suspect, astra] > 0
+    controls_clean = matches[luna_affected, astra] == 0 and matches[astra, luna_healthy] == 0
+    if like_luna and not like_astra and controls_clean:
+        return 'ПИШЕТ КАК LUNA 5.6, А НЕ КАК НАСТОЯЩАЯ ASTRA'
+    if like_astra and not like_luna and controls_clean:
+        return 'ПИШЕТ КАК НАСТОЯЩАЯ ASTRA'
+    return 'НЕЯСНО'
+
+
+def main(affected_folder, healthy_folder):
+    affected, healthy = load_stories(affected_folder), load_stories(healthy_folder)
+    topics = list(dict.fromkeys(topic for _, topic in affected))
+    sources = ((affected, ASTRA), (affected, LUNA_56), (healthy, ASTRA), (healthy, LUNA_56))
+    texts = {
+        author: [words(stories.get((model, topic), '')) for topic in topics]
+        for author, (stories, model) in zip(AUTHORS, sources)
+    }
+
+    print(
+        'Самый длинный общий кусок рассказов на одну тему, слов подряд. '
+        f'Совпадение: от {MIN_MATCH}.\nТемы: {"; ".join(topics)}\n'
+    )
+    matches = {}
+    for first, second in combinations(AUTHORS, 2):
+        runs = [longest_common_run(a, b) for a, b in zip(texts[first], texts[second])]
+        passages = [passage for size, passage in runs if size >= MIN_MATCH]
+        matches[first, second] = len(passages)
+        sizes = [size for size, _ in runs]
+        print(f'{first:21} и {second:18} {sizes}  совпадений {len(passages)} из {len(topics)}')
+        for passage in passages:
+            print(f'      "{passage}"')
+    print('\nПО ПРАВИЛУ:', conclude(matches))
+
+
+if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')
+    main(*sys.argv[1:3])

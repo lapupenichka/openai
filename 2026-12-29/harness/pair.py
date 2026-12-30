@@ -1,30 +1,96 @@
-"""Run the affected and the healthy account at the same time: one machine, one codex.exe, identical requests.
+"""Run the affected and the healthy account at the same time.
 
-Decision rules: PREREG.md, addendum 2. Scoring: score.py.
-Usage: python pair.py --codex CODEX_EXE --work EMPTY_DIR --good HEALTHY_CODEX_HOME --bad AFFECTED_CODEX_HOME
+One machine, one codex.exe, identical requests. Decision rules: PREREG.md, addendum 2.
+Scoring: score.py.
+Usage: python pair.py --codex CODEX_EXE --work EMPTY_DIR --good HEALTHY_HOME --bad AFFECTED_HOME
 """
-import argparse, subprocess, sys
-from pathlib import Path
 
-HERE = Path(__file__).resolve().parent; RUNS = HERE.parent / 'runs'; REAL, SWAP = 'МОДЕЛЬ НАСТОЯЩАЯ', 'ОТВЕЧАЕТ ДРУГАЯ МОДЕЛЬ'
+import argparse
+import subprocess
+import sys
+
+from common import HARNESS, RUNS
+
+GENUINE, SWAPPED = 'МОДЕЛЬ НАСТОЯЩАЯ', 'ОТВЕЧАЕТ ДРУГАЯ МОДЕЛЬ'
+TITLES = {'good': 'ЗДОРОВЫЙ АККАУНТ', 'bad': 'ПРОБЛЕМНЫЙ АККАУНТ'}
 
 
-def decide(good, bad):
-    if REAL in good and SWAP in bad: return 'ПОДМЕНА ПОДТВЕРЖДЕНА СВОИМ ЭТАЛОНОМ: отличается только аккаунт'
-    if SWAP in good and SWAP in bad: return 'ВЫВОД О ПОДМЕНЕ СНИМАЕТСЯ: здоровый аккаунт ведёт себя так же'
+def conclude(good, bad):
+    if GENUINE in good and SWAPPED in bad:
+        return 'ПОДМЕНА ПОДТВЕРЖДЕНА СВОИМ ЭТАЛОНОМ: отличается только аккаунт'
+    if SWAPPED in good and SWAPPED in bad:
+        return 'ВЫВОД О ПОДМЕНЕ СНИМАЕТСЯ: здоровый аккаунт ведёт себя так же'
     return 'НЕ ДОКАЗАНО: результаты не подходят ни под одно правило'
 
 
+def start_run(args, who, home, settings):
+    """Start run.py for one account."""
+    command = [sys.executable, 'run.py', '--codex', args.codex, '--home', home]
+    command += ['--work', args.work, '--tag', f'{args.tag}_{who}']
+    command += ['--parallel', args.parallel, '--blocks', args.blocks]
+    if args.catalog:
+        command += ['--catalog', args.catalog]
+    for setting in args.config + settings:
+        command += ['--config', setting]
+    return subprocess.Popen(command, cwd=HARNESS, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
+def score_run(folder, reference, run_output):
+    """Report of score.py, or the end of both outputs if it failed."""
+    command = [sys.executable, 'score.py', str(folder)]
+    if reference:
+        command += ['--ref', str(reference)]
+    score = subprocess.run(command, cwd=HARNESS, capture_output=True, text=True, encoding='utf-8')
+    return score.stdout or score.stderr[-800:] + run_output[-800:]
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--codex', required=True, help='path to codex.exe')
+    parser.add_argument('--work', required=True, help='empty working directory')
+    parser.add_argument('--good', required=True, help='CODEX_HOME of the healthy account')
+    parser.add_argument('--bad', required=True, help='CODEX_HOME of the affected account')
+    parser.add_argument('--blocks', default='pre,meter,audio,audio2,know,stock')
+    parser.add_argument('--parallel', default='2')
+    parser.add_argument('--tag', default='pair', help='name of the run')
+    parser.add_argument('--config', action='append', default=[], help='setting for both accounts')
+    parser.add_argument('--good-config', action='append', default=[])
+    parser.add_argument('--bad-config', action='append', default=[])
+    parser.add_argument('--catalog', help='model catalog file, dry runs only')
+    return parser.parse_args()
+
+
 def main():
-    ap = argparse.ArgumentParser(); [ap.add_argument(x, required=True) for x in ('--codex', '--work', '--good', '--bad')]; ap.add_argument('--blocks', default='pre,meter,audio,audio2,know,stock'); ap.add_argument('--parallel', default='2'); ap.add_argument('--tag', default='pair')
-    ap.add_argument('--config', action='append', default=[], help='settings shared by both accounts'); ap.add_argument('--bad-config', action='append', default=[]); ap.add_argument('--good-config', action='append', default=[]); ap.add_argument('--catalog'); a = ap.parse_args(); P = {}
-    for who, home, cfg in (('good', a.good, a.good_config), ('bad', a.bad, a.bad_config)):
-        P[who] = subprocess.Popen([sys.executable, 'run.py', '--codex', a.codex, '--home', home, '--work', a.work, '--tag', f'{a.tag}_{who}', '--parallel', a.parallel, '--blocks', a.blocks] + (['--catalog', a.catalog] if a.catalog else []) + sum([['--config', c] for c in a.config + cfg], []), cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    out = {w: p.communicate(timeout=560)[0].decode('utf-8', 'replace') for w, p in P.items()}; D = {w: sorted(RUNS.glob(f'*_{a.tag}_{w}'))[-1] for w in P}; res = {}
-    for w, title in (('good', 'ЗДОРОВЫЙ АККАУНТ'), ('bad', 'ПРОБЛЕМНЫЙ АККАУНТ')):
-        s = subprocess.run([sys.executable, 'score.py', str(D[w])] + (['--ref', str(D['good'])] if w == 'bad' else []), cwd=HERE, capture_output=True, text=True, encoding='utf-8'); t = s.stdout or s.stderr[-800:] + out[w][-800:]
-        (D[w] / 'score.txt').write_text(t, encoding='utf-8'); res[w] = t.strip().splitlines()[-1]; print(f'===== {title}  {D[w].name}\n{t}')
-    v = decide(res['good'], res['bad']); print('ИТОГ ПО ДОПОЛНЕНИЮ 2:', v); (D['good'] / 'pair.txt').write_text(f"здоровый {D['good'].name}: {res['good']}\nпроблемный {D['bad'].name}: {res['bad']}\nИТОГ ПО ДОПОЛНЕНИЮ 2: {v}\n", encoding='utf-8')
+    args = parse_args()
+    processes = {
+        'good': start_run(args, 'good', args.good, args.good_config),
+        'bad': start_run(args, 'bad', args.bad, args.bad_config),
+    }
+    outputs = {
+        who: process.communicate(timeout=560)[0].decode('utf-8', 'replace')
+        for who, process in processes.items()
+    }
+    folders = {who: sorted(RUNS.glob(f'*_{args.tag}_{who}'))[-1] for who in processes}
+
+    verdicts = {}
+    for who, title in TITLES.items():
+        folder = folders[who]
+        reference = folders['good'] if who == 'bad' else None
+        report = score_run(folder, reference, outputs[who])
+        (folder / 'score.txt').write_text(report, encoding='utf-8')
+        verdicts[who] = report.strip().splitlines()[-1]
+        print(f'===== {title}  {folder.name}\n{report}')
+
+    result = f'ИТОГ ПО ДОПОЛНЕНИЮ 2: {conclude(verdicts["good"], verdicts["bad"])}'
+    print(result)
+    (folders['good'] / 'pair.txt').write_text(
+        f'здоровый {folders["good"].name}: {verdicts["good"]}\n'
+        f'проблемный {folders["bad"].name}: {verdicts["bad"]}\n'
+        f'{result}\n',
+        encoding='utf-8',
+    )
 
 
-if __name__ == '__main__': sys.stdout.reconfigure(encoding='utf-8'); main()
+if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')
+    main()
