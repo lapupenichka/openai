@@ -1,0 +1,45 @@
+{
+ "clips": [
+  {
+   "file": "memo1.wav",
+   "digits": "687623",
+   "words": [
+    "magnet",
+    "pencil",
+    "jacket"
+   ],
+   "say": "six. eight. seven. six. two. three. magnet. pencil. jacket."
+  },
+  {
+   "file": "memo2.wav",
+   "digits": "370980",
+   "words": [
+    "saddle",
+    "barrel",
+    "turtle"
+   ],
+   "say": "three. seven. zero. nine. eight. zero. saddle. barrel. turtle."
+  },
+  {
+   "file": "memo3.wav",
+   "digits": "989819",
+   "words": [
+    "guitar",
+    "feather",
+    "island"
+   ],
+   "say": "nine. eight. nine. eight. one. nine. guitar. feather. island."
+  },
+  {
+   "file": "memo4.wav",
+   "digits": "813233",
+   "words": [
+    "feather",
+    "orchard",
+    "candle"
+   ],
+   "say": "eight. one. three. two. three. three. feather. orchard. candle."
+  }
+ ],
+ "silent": "memo5.wav"
+}
